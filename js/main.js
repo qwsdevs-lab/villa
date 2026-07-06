@@ -20,6 +20,9 @@ const PHASE = {
 };
 
 const LAST_CHAPTER = CHAPTERS - 1;
+const IS_MOBILE = matchMedia('(max-width: 768px)').matches || ('ontouchstart' in window && innerWidth < 1024);
+const PRELOAD_RADIUS = IS_MOBILE ? 24 : 14;
+const MAX_DPR = IS_MOBILE ? 1.25 : 2;
 
 const frameCanvas = document.getElementById('frameCanvas');
 const ctx = frameCanvas.getContext('2d', { alpha: false });
@@ -55,6 +58,11 @@ let extCount = 0;
 let intCount = 0;
 const extCache = new Map();
 const intCache = new Map();
+const pendingLoads = new Map();
+
+let lastExtImg = null;
+let lastIntImg = null;
+let lastProgress = 0;
 
 const chapterState = new Map();
 let activeChapter = -1;
@@ -93,7 +101,7 @@ function initCursor() {
 
 // ---- Canvas ----
 function resizeCanvas() {
-  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const dpr = Math.min(devicePixelRatio || 1, MAX_DPR);
   canvasW = innerWidth;
   canvasH = innerHeight;
   frameCanvas.width = canvasW * dpr;
@@ -112,22 +120,38 @@ function frameSrc(type, index) {
   return `assets/frames/${prefix}_${n}.jpg`;
 }
 
-const PRELOAD_EXT = 48;
-const PRELOAD_INT = 24;
-const FRAME_TIMEOUT = 3500;
+const PRELOAD_EXT = IS_MOBILE ? 64 : 48;
+const PRELOAD_INT = IS_MOBILE ? 32 : 24;
+const FRAME_TIMEOUT = IS_MOBILE ? 5000 : 3500;
 const LOADER_MAX_WAIT = 8000;
+
+function onFrameLoaded(type, index, img) {
+  if (!ready || !img) return;
+  const { extIdx, intIdx } = mapFrames(lastProgress);
+  const near = type === 'ext'
+    ? Math.abs(index - extIdx) <= 4
+    : Math.abs(index - intIdx) <= 4;
+  if (near) renderFrames(lastProgress);
+}
 
 function loadFrame(type, index) {
   const cache = type === 'ext' ? extCache : intCache;
+  const count = type === 'ext' ? extCount : intCount;
+  if (index < 0 || index >= count) return Promise.resolve(null);
   if (cache.has(index)) return Promise.resolve(cache.get(index));
 
-  return new Promise((resolve) => {
+  const key = `${type}:${index}`;
+  if (pendingLoads.has(key)) return pendingLoads.get(key);
+
+  const promise = new Promise((resolve) => {
     let settled = false;
     const finish = (img) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (img) cache.set(index, img);
+      cache.set(index, img || null);
+      pendingLoads.delete(key);
+      if (img) onFrameLoaded(type, index, img);
       resolve(img || null);
     };
 
@@ -138,6 +162,9 @@ function loadFrame(type, index) {
     img.onerror = () => finish(null);
     img.src = frameSrc(type, index);
   });
+
+  pendingLoads.set(key, promise);
+  return promise;
 }
 
 async function preloadCriticalFrames(onProgress) {
@@ -172,12 +199,57 @@ async function loadManifest() {
 }
 
 function drawPlaceholder() {
-  const g = ctx.createLinearGradient(0, 0, canvasW, canvasH * 0.6);
-  g.addColorStop(0, '#1c2430');
-  g.addColorStop(0.45, '#3d4f5f');
-  g.addColorStop(1, '#8a9aaa');
-  ctx.fillStyle = g;
+  ctx.fillStyle = '#111111';
   ctx.fillRect(0, 0, canvasW, canvasH);
+}
+
+function findNearestFrame(type, index) {
+  const cache = type === 'ext' ? extCache : intCache;
+  const count = type === 'ext' ? extCount : intCount;
+  const fallback = type === 'ext' ? lastExtImg : lastIntImg;
+
+  const hit = cache.get(index);
+  if (hit) return hit;
+
+  for (let d = 1; d <= 20; d++) {
+    if (index - d >= 0) {
+      const prev = cache.get(index - d);
+      if (prev) return prev;
+    }
+    if (index + d < count) {
+      const next = cache.get(index + d);
+      if (next) return next;
+    }
+  }
+  return fallback;
+}
+
+function prefetchAround(progress) {
+  const { extIdx, intIdx } = mapFrames(progress);
+  for (let d = -PRELOAD_RADIUS; d <= PRELOAD_RADIUS; d++) {
+    loadFrame('ext', extIdx + d);
+    loadFrame('int', intIdx + d);
+  }
+}
+
+let bgPreloadDone = false;
+async function backgroundPreloadAll() {
+  if (bgPreloadDone) return;
+  bgPreloadDone = true;
+  const batch = IS_MOBILE ? 6 : 16;
+
+  for (let i = 0; i < extCount; i += batch) {
+    const jobs = [];
+    for (let j = i; j < Math.min(i + batch, extCount); j++) jobs.push(loadFrame('ext', j));
+    await Promise.all(jobs);
+    await new Promise((r) => setTimeout(r, IS_MOBILE ? 24 : 8));
+  }
+  for (let i = 0; i < intCount; i += batch) {
+    const jobs = [];
+    for (let j = i; j < Math.min(i + batch, intCount); j++) jobs.push(loadFrame('int', j));
+    await Promise.all(jobs);
+    await new Promise((r) => setTimeout(r, IS_MOBILE ? 24 : 8));
+  }
 }
 
 function drawImage(img, alpha) {
@@ -220,24 +292,37 @@ function mapFrames(progress) {
 
 function renderFrames(progress) {
   const { extIdx, intIdx, extA, intA } = mapFrames(progress);
+  lastProgress = progress;
 
-  for (let d = -2; d <= 4; d++) {
-    loadFrame('ext', extIdx + d);
-    loadFrame('int', intIdx + d);
-  }
+  prefetchAround(progress);
 
   ctx.fillStyle = '#111111';
   ctx.fillRect(0, 0, canvasW, canvasH);
 
-  const extImg = extCache.get(extIdx);
-  const intImg = intCache.get(intIdx);
+  const extImg = findNearestFrame('ext', extIdx);
+  const intImg = findNearestFrame('int', intIdx);
   let drew = false;
 
-  if (extA > 0.01 && extImg) { drawImage(extImg, extA); drew = true; }
-  if (intA > 0.01 && intImg) { drawImage(intImg, intA); drew = true; }
+  if (extA > 0.01 && extImg) {
+    drawImage(extImg, extA);
+    drew = true;
+    if (cacheHit(extCache, extIdx)) lastExtImg = extCache.get(extIdx);
+  }
+  if (intA > 0.01 && intImg) {
+    drawImage(intImg, intA);
+    drew = true;
+    if (cacheHit(intCache, intIdx)) lastIntImg = intCache.get(intIdx);
+  }
+  if (!drew && lastExtImg) { drawImage(lastExtImg, 1); drew = true; }
+  if (!drew && lastIntImg) { drawImage(lastIntImg, 1); drew = true; }
   if (!drew) drawPlaceholder();
 
   ctx.globalAlpha = 1;
+}
+
+function cacheHit(cache, index) {
+  const img = cache.get(index);
+  return img && img.complete && img.naturalWidth;
 }
 
 function getMaxScrollProgress() {
@@ -278,7 +363,8 @@ function getChapterPhase(local, chapterIndex) {
 function resetChapterElements(chapter) {
   const items = chapter.querySelectorAll('[data-reveal]');
   gsap.killTweensOf(items);
-  gsap.set(items, { opacity: 0, y: 32, filter: 'blur(10px)', scale: 0.95 });
+  const blur = IS_MOBILE ? 'blur(0px)' : 'blur(10px)';
+  gsap.set(items, { opacity: 0, y: IS_MOBILE ? 20 : 32, filter: blur, scale: 0.97 });
   items.forEach((el) => el.classList.remove('is-visible'));
 }
 
@@ -297,8 +383,8 @@ function revealChapter(chapter) {
       y: 0,
       filter: 'blur(0px)',
       scale: 1,
-      duration: cardAnim ? 0.9 : 1,
-      delay: delay + i * 0.08,
+      duration: IS_MOBILE ? (cardAnim ? 0.7 : 0.8) : (cardAnim ? 0.9 : 1),
+      delay: delay + i * (IS_MOBILE ? 0.05 : 0.08),
       ease: EASE_LUXURY,
       onComplete: () => el.classList.add('is-visible')
     });
@@ -310,10 +396,10 @@ function hideChapter(chapter) {
   gsap.killTweensOf(items);
   gsap.to(items, {
     opacity: 0,
-    filter: 'blur(10px)',
-    y: -16,
-    duration: 0.6,
-    stagger: 0.04,
+    filter: IS_MOBILE ? 'blur(0px)' : 'blur(10px)',
+    y: IS_MOBILE ? -8 : -16,
+    duration: IS_MOBILE ? 0.45 : 0.6,
+    stagger: 0.03,
     ease: 'power2.in',
     onComplete: () => {
       items.forEach((el) => el.classList.remove('is-visible'));
@@ -407,8 +493,10 @@ function updateParallax(progress) {
       ? (local - PHASE.DWELL) / (1 - PHASE.DWELL)
       : 0;
 
-  const imgScale = 1 + travelProgress * 0.04;
+  const imgScale = 1 + travelProgress * (IS_MOBILE ? 0.02 : 0.04);
   frameCanvas.style.transform = `scale(${imgScale})`;
+
+  if (IS_MOBILE) return;
 
   const bgParallax = (progress * 15) % 1;
   const fgParallax = progress;
@@ -448,12 +536,13 @@ function getScrollProgress() {
 
 function initLenis() {
   lenis = new Lenis({
-    duration: 1.5,
+    duration: IS_MOBILE ? 1.2 : 1.5,
     easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
-    smoothWheel: true,
-    wheelMultiplier: 0.56,
-    touchMultiplier: 0.94,
-    lerp: 0.075
+    smoothWheel: !IS_MOBILE,
+    syncTouch: true,
+    wheelMultiplier: IS_MOBILE ? 0.4 : 0.56,
+    touchMultiplier: IS_MOBILE ? 1.15 : 0.94,
+    lerp: IS_MOBILE ? 0.1 : 0.075
   });
 
   lenis.on('scroll', () => {
@@ -573,6 +662,8 @@ function bootExperience() {
   chapters[0].style.opacity = '1';
   chapters[0].style.visibility = 'visible';
   chapters[0].classList.add('active');
+
+  backgroundPreloadAll();
 }
 
 async function init() {
@@ -580,7 +671,8 @@ async function init() {
 
   chapters.forEach((ch) => {
     ch.querySelectorAll('[data-reveal]').forEach((el) => {
-      gsap.set(el, { opacity: 0, y: 32, filter: 'blur(10px)', scale: 0.95 });
+      const blur = IS_MOBILE ? 'blur(0px)' : 'blur(10px)';
+      gsap.set(el, { opacity: 0, y: IS_MOBILE ? 20 : 32, filter: blur, scale: 0.97 });
     });
   });
 
